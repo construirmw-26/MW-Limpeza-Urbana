@@ -124,8 +124,13 @@ function toast(msg){
 
 // Modal de confirmação próprio (não depende de window.confirm, que em
 // alguns navegadores de celular/apps não funciona direito).
-function confirmarAcao(msg, onConfirm){
+function confirmarAcao(msg, onConfirm, opcoes){
   document.getElementById('modal-msg').textContent = msg;
+  // Por padrão é um botão vermelho "Excluir"; dá pra trocar o texto/cor
+  // quando a confirmação não é de exclusão (ex: adicionar ruas em lote).
+  const btn = document.getElementById('modal-confirm');
+  btn.textContent = (opcoes && opcoes.textoBotao) || 'Excluir';
+  btn.style.background = (opcoes && opcoes.corBotao) || 'var(--danger)';
   document.getElementById('modal-overlay').classList.remove('hidden');
   const btnConfirm = document.getElementById('modal-confirm');
   const btnCancel = document.getElementById('modal-cancel');
@@ -1368,6 +1373,30 @@ function renderDocumentosCidade(c){
   `;
 }
 
+// ------------- Padrão de escrita dos nomes de rua -------------
+// Primeira letra de cada palavra maiúscula e o resto minúsculo, menos as
+// ligações "de, da, do, das, dos, e" (que ficam minúsculas, a não ser no
+// começo). Abreviações com ponto (Dr., D., V.) e números romanos (II, IV)
+// ficam como devem. Ex: "RUA DAS rosas" → "Rua das Rosas",
+// "rua dr. vicente dalle" → "Rua Dr. Vicente Dalle".
+const LIGACOES_NOME_RUA = ['de','da','do','das','dos','e','di','du'];
+function padronizarNomeRua(nome){
+  const palavras = String(nome || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+  return palavras.map((p, i) => {
+    const min = p.toLocaleLowerCase('pt-BR');
+    if(i > 0 && LIGACOES_NOME_RUA.includes(min)) return min;
+    if(/^(i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii)$/i.test(p) && i > 0) return p.toUpperCase();
+    return min.charAt(0).toLocaleUpperCase('pt-BR') + min.slice(1);
+  }).join(' ');
+}
+// Chave pra comparar se duas ruas são a mesma: sem acento, sem diferença de
+// maiúscula/minúscula, sem pontuação e espaços extras ("Rua São José" =
+// "rua sao jose" = "RUA SÃO  JOSÉ").
+function chaveNomeRua(nome){
+  return String(nome || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+    .replace(/[.,;:'"´`]/g, '').replace(/\s+/g, ' ').trim();
+}
+
 function renderRuasCidade(c, ruas){
   const semRuas = ruas.length === 0;
   const options = semRuas
@@ -1389,6 +1418,11 @@ function renderRuasCidade(c, ruas){
     </div>
     <input type="text" id="rua-bairro-${c.id}" placeholder="Bairro (opcional)" style="margin-top:8px;" onkeydown="if(event.key==='Enter'){event.preventDefault();adicionarRua('${c.id}');}">
     <button class="btn btn-outline" style="margin-top:8px;" onclick="adicionarRua('${c.id}')">+ Adicionar rua</button>
+
+    <label style="margin-top:18px;">Adicionar várias ruas de uma vez</label>
+    <textarea id="ruas-lote-${c.id}" rows="6" placeholder="Cole aqui a lista de ruas, uma por linha. Ex:&#10;Rua São José&#10;Avenida Brasil&#10;Praça da Matriz"></textarea>
+    <button class="btn btn-outline" style="margin-top:8px;" onclick="adicionarRuasEmLote('${c.id}')">+ Adicionar todas as ruas da lista</button>
+    <div class="note" style="margin-top:6px;">O app arruma a escrita sozinho (primeira letra de cada palavra maiúscula, "de/da/do/das/dos" minúsculos) e não cadastra de novo rua que já existe nesta cidade nem rua repetida na lista — mesmo se estiver escrita com ou sem acento, maiúscula ou minúscula.</div>
     <div class="note" style="margin-top:6px;">As ruas cadastradas aqui aparecem para o encarregado escolher em "+ Registro" — ele só seleciona, não digita, para manter a lista padronizada.</div>
   `;
 }
@@ -1397,10 +1431,16 @@ async function adicionarRua(cidadeId){
   const nomeInput = document.getElementById('rua-nome-'+cidadeId);
   const numeroInput = document.getElementById('rua-numero-'+cidadeId);
   const bairroInput = document.getElementById('rua-bairro-'+cidadeId);
-  const nome = nomeInput.value.trim();
+  const nome = padronizarNomeRua(nomeInput.value);
   if(!nome){ toast('Informe o nome da rua.'); return; }
   const numero = numeroInput.value.trim();
-  const bairro = bairroInput.value.trim();
+  const bairro = padronizarNomeRua(bairroInput.value);
+  // Não deixa cadastrar a mesma rua duas vezes na cidade (mesmo nome e número)
+  try{
+    const existentes = await api('GET', '/api/ruas?cidadeId=' + encodeURIComponent(cidadeId));
+    const dup = existentes.find(r => chaveNomeRua(r.nome) === chaveNomeRua(nome) && chaveNomeRua(r.numero) === chaveNomeRua(numero));
+    if(dup){ toast('A rua "' + dup.nome + '" já está cadastrada nesta cidade.'); return; }
+  }catch(e){ /* se não conseguir conferir, o servidor confere de novo */ }
   try{
     await api('POST', '/api/ruas', { cidadeId, nome, numero, bairro });
     nomeInput.value=''; numeroInput.value=''; bairroInput.value='';
@@ -1409,6 +1449,41 @@ async function adicionarRua(cidadeId){
   }catch(e){
     toast(e.message || 'Não consegui adicionar a rua.');
   }
+}
+
+async function adicionarRuasEmLote(cidadeId){
+  const campo = document.getElementById('ruas-lote-' + cidadeId);
+  const linhas = campo.value.split(/\r?\n/).map(l => padronizarNomeRua(l.replace(/^[\s\-•*]+/, ''))).filter(Boolean);
+  if(linhas.length === 0){ toast('Cole a lista de ruas, uma por linha.'); return; }
+  let existentes = [];
+  try{ existentes = await api('GET', '/api/ruas?cidadeId=' + encodeURIComponent(cidadeId)); }catch(e){}
+  const chavesExistentes = new Set(existentes.map(r => chaveNomeRua(r.nome)));
+  const vistas = new Set();
+  const novas = [], jaExistiam = [], repetidasNaLista = [];
+  for(const nome of linhas){
+    const k = chaveNomeRua(nome);
+    if(chavesExistentes.has(k)) jaExistiam.push(nome);
+    else if(vistas.has(k)) repetidasNaLista.push(nome);
+    else { vistas.add(k); novas.push(nome); }
+  }
+  const cidade = (CIDADES.find(c => c.id === cidadeId) || {}).nome || 'esta cidade';
+  if(novas.length === 0){
+    alert('Nenhuma rua nova pra cadastrar em ' + cidade + ': todas as ' + linhas.length + ' da lista já estão cadastradas (ou repetidas na própria lista).');
+    return;
+  }
+  let msg = 'Cadastrar ' + novas.length + ' rua(s) nova(s) em ' + cidade + '?';
+  if(jaExistiam.length) msg += '\n\n' + jaExistiam.length + ' já estavam cadastradas e serão ignoradas:\n• ' + jaExistiam.slice(0, 8).join('\n• ') + (jaExistiam.length > 8 ? '\n• ... e mais ' + (jaExistiam.length - 8) : '');
+  if(repetidasNaLista.length) msg += '\n\n' + repetidasNaLista.length + ' estavam repetidas na lista (entram só uma vez):\n• ' + repetidasNaLista.slice(0, 8).join('\n• ');
+  confirmarAcao(msg, async () => {
+    try{
+      const r = await api('POST', '/api/ruas/lote', { cidadeId, nomes: novas });
+      campo.value = '';
+      await renderCidades();
+      toast(r.adicionadas.length + ' rua(s) cadastrada(s) ✓' + (r.jaExistiam.length ? ' — ' + r.jaExistiam.length + ' já existiam' : ''));
+    }catch(e){
+      alert('Não consegui cadastrar as ruas. ' + (e.message || ''));
+    }
+  }, { textoBotao: 'Cadastrar', corBotao: 'var(--primary)' });
 }
 
 function removerRua(cidadeId, ruaId, nome){
