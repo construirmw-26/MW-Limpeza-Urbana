@@ -175,6 +175,31 @@ function copiarFotoExistente(url, podeVer) {
   return "/uploads/" + nome;
 }
 
+// Mesmo padrão de escrita e comparação de nomes de rua usado no app
+// (public/app.js: padronizarNomeRua / chaveNomeRua) — repetido aqui pra
+// garantir o padrão mesmo se alguém mandar direto pela API.
+const LIGACOES_NOME_RUA = ["de", "da", "do", "das", "dos", "e", "di", "du"];
+function padronizarNomeRua(nome) {
+  const palavras = String(nome || "").replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+  return palavras
+    .map((p, i) => {
+      const min = p.toLocaleLowerCase("pt-BR");
+      if (i > 0 && LIGACOES_NOME_RUA.includes(min)) return min;
+      if (i > 0 && /^(i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii)$/i.test(p)) return p.toUpperCase();
+      return min.charAt(0).toLocaleUpperCase("pt-BR") + min.slice(1);
+    })
+    .join(" ");
+}
+function chaveNomeRua(nome) {
+  return String(nome || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[.,;:'"´`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function removerFotoSeForUpload(url) {
   if (!url || typeof url !== "string" || !url.startsWith("/uploads/")) return;
   const full = path.join(UPLOADS_DIR, path.basename(url));
@@ -457,12 +482,18 @@ const server = http.createServer(async (req, res) => {
             return sendJSON(res, 400, { erro: "Selecione uma cidade válida." });
           }
           if (!nome) return sendJSON(res, 400, { erro: "Informe o nome da rua." });
+          const numero = String(body.numero || "").trim();
+          const nomePadrao = padronizarNomeRua(nome);
+          const dup = state.ruas.find(
+            (r) => r.cidadeId === cidadeId && chaveNomeRua(r.nome) === chaveNomeRua(nomePadrao) && chaveNomeRua(r.numero) === chaveNomeRua(numero)
+          );
+          if (dup) return sendJSON(res, 409, { erro: `A rua "${dup.nome}" já está cadastrada nesta cidade.` });
           const nova = {
             id: crypto.randomUUID(),
             cidadeId,
-            nome,
-            numero: String(body.numero || "").trim(),
-            bairro: String(body.bairro || "").trim(),
+            nome: nomePadrao,
+            numero,
+            bairro: padronizarNomeRua(body.bairro),
             criadoEm: new Date().toISOString(),
           };
           state.ruas.push(nova);
@@ -470,6 +501,37 @@ const server = http.createServer(async (req, res) => {
           return sendJSON(res, 201, state.ruas.filter((r) => r.cidadeId === cidadeId));
         }
       }
+      // ---- Cadastrar várias ruas de uma vez (só administrador) ----
+      // Padroniza a escrita de cada nome e pula as que já existem na cidade
+      // (comparando sem acento/maiúscula) e as repetidas dentro da lista.
+      if (urlPath === "/api/ruas/lote" && method === "POST") {
+        if (!requireAdmin(req, res)) return;
+        const body = await readJSON(req);
+        const cidadeId = String(body.cidadeId || "");
+        if (!cidadeId || !state.cidades.some((c) => c.id === cidadeId)) {
+          return sendJSON(res, 400, { erro: "Selecione uma cidade válida." });
+        }
+        const nomes = Array.isArray(body.nomes) ? body.nomes : [];
+        const chaves = new Set(state.ruas.filter((r) => r.cidadeId === cidadeId).map((r) => chaveNomeRua(r.nome)));
+        const adicionadas = [];
+        const jaExistiam = [];
+        const agora = new Date().toISOString();
+        for (const bruto of nomes.slice(0, 2000)) {
+          const nome = padronizarNomeRua(bruto);
+          if (!nome) continue;
+          const k = chaveNomeRua(nome);
+          if (chaves.has(k)) {
+            jaExistiam.push(nome);
+            continue;
+          }
+          chaves.add(k);
+          state.ruas.push({ id: crypto.randomUUID(), cidadeId, nome, numero: "", bairro: "", criadoEm: agora });
+          adicionadas.push(nome);
+        }
+        if (adicionadas.length) persist();
+        return sendJSON(res, 200, { adicionadas, jaExistiam, ruas: state.ruas.filter((r) => r.cidadeId === cidadeId) });
+      }
+
       const ruaMatch = urlPath.match(/^\/api\/ruas\/([^/]+)$/);
       if (ruaMatch && method === "PUT") {
         if (!requireAdmin(req, res)) return;
